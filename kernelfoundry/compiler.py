@@ -51,6 +51,10 @@ def compile_glsl_to_spirv(
     out: str | Path | None = None,
     glslang_validator: str = "glslangValidator",
     extra_args: list[str] | None = None,
+    *,
+    audit_spirv: bool | None = None,
+    allowed_hazards: int = 0,
+    verifier_cmd: str | None = None,
 ) -> Path:
     """Compiles a GLSL compute shader to SPIR-V via glslangValidator.
 
@@ -62,6 +66,11 @@ def compile_glsl_to_spirv(
         out: Output `.spv` path; defaults to `src` with its suffix replaced by `.spv`.
         glslang_validator: Name/path of the glslangValidator executable.
         extra_args: Additional CLI args to pass through to glslangValidator.
+        audit_spirv: When True (or when ``KERNELFOUNDRY_SPIRV_AUDIT=1`` and unset), runs
+            :func:`kernelfoundry.testing.enforce_spirv_audit` on the emitted module and raises
+            :class:`kernelfoundry.testing.SpirvAuditError` on disallowed hazards.
+        allowed_hazards: Bitmask of :class:`kernelfoundry.testing.SpirvHazard` flags to permit.
+        verifier_cmd: Optional path to an external verifier (e.g., ``omega-verify-spv``).
 
     Returns:
         The path to the compiled SPIR-V module.
@@ -69,11 +78,20 @@ def compile_glsl_to_spirv(
     Raises:
         subprocess.CalledProcessError: If compilation fails, with the compiler's stdout/stderr
             attached to the exception.
+        kernelfoundry.testing.SpirvAuditError: If ``audit_spirv`` is enabled and the emitted
+            module fails static verification.
     """
     src = Path(src)
     out = Path(out) if out is not None else src.with_suffix(".spv")
     cmd = [glslang_validator, "-V", str(src), "-o", str(out), *(extra_args or [])]
     subprocess.run(cmd, check=True, capture_output=True, text=True)
+    should_audit = (
+        audit_spirv if audit_spirv is not None else os.environ.get("KERNELFOUNDRY_SPIRV_AUDIT", "").strip() == "1"
+    )
+    if should_audit:
+        from kernelfoundry.testing import enforce_spirv_audit
+
+        enforce_spirv_audit(out, allowed_hazards=allowed_hazards, verifier_cmd=verifier_cmd)
     return out
 
 
