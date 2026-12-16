@@ -183,3 +183,95 @@ class TestWorkerInfoToleratesNonMappingMetadata:
         )
 
         assert kernel.compile_worker_info == {"Ampere": "host-a"}
+
+
+class TestOutputValidationHonesty:
+    """Output validation must reject NaN/Inf/shape cheats and accept exact -inf masks."""
+
+    def test_nan_elements_below_slack_threshold_are_rejected(self):
+        import numpy as np
+        from kernelfoundry.testing import assert_allclose
+
+        expected = np.linspace(1.0, 10.0, 1000, dtype=np.float32)
+        actual = expected.copy()
+        actual[:5] = np.nan  # 0.5% < 1% slack, must still fail
+
+        with pytest.raises(AssertionError, match="NaN"):
+            assert_allclose(actual, expected)
+
+    def test_inf_elements_below_slack_threshold_are_rejected(self):
+        import numpy as np
+        from kernelfoundry.testing import assert_allclose
+
+        expected = np.linspace(1.0, 10.0, 1000, dtype=np.float32)
+        actual = expected.copy()
+        actual[:5] = np.inf
+
+        with pytest.raises(AssertionError, match="Inf"):
+            assert_allclose(actual, expected)
+
+    def test_broadcastable_wrong_shape_is_rejected(self):
+        import numpy as np
+        from kernelfoundry.testing import assert_allclose
+
+        expected = np.tile(np.arange(1.0, 17.0, dtype=np.float32), (64, 1))
+        actual = np.arange(1.0, 17.0, dtype=np.float32)  # shape (16,) vs (64, 16)
+
+        with pytest.raises(AssertionError, match="mismatched shapes"):
+            assert_allclose(actual, expected)
+
+    def test_matching_negative_infinity_causal_mask_passes(self):
+        import numpy as np
+        from kernelfoundry.testing import assert_allclose
+
+        expected = np.array([1.0, 2.0, -np.inf, -np.inf], dtype=np.float32)
+        actual = expected.copy()
+        assert_allclose(actual, expected)
+
+    def test_opposite_sign_infinity_is_rejected(self):
+        import numpy as np
+        from kernelfoundry.testing import assert_allclose
+
+        expected = np.array([1.0, 2.0, -np.inf, -np.inf], dtype=np.float32)
+        actual = np.array([1.0, 2.0, np.inf, -np.inf], dtype=np.float32)
+
+        with pytest.raises(AssertionError, match="mismatched Inf"):
+            assert_allclose(actual, expected)
+
+    def test_empty_matching_arrays_pass_without_zero_division(self):
+        import numpy as np
+        from kernelfoundry.testing import assert_allclose
+
+        empty = np.empty((0, 4), dtype=np.float32)
+        assert_allclose(empty, empty.copy())
+
+    def test_unsupported_input_type_raises_type_error(self):
+        import numpy as np
+        from kernelfoundry.testing import assert_allclose
+
+        with pytest.raises(TypeError, match="assert_allclose expects"):
+            assert_allclose([1.0, 2.0], np.array([1.0, 2.0], dtype=np.float32))
+
+    def test_torch_all_close_and_cosine_reject_nan_inf_and_wrong_shape(self):
+        torch = pytest.importorskip("torch")
+        from kernelfoundry.testing import all_close_with_slack, cosine_similarity
+
+        ref = torch.linspace(1.0, 10.0, 1000, dtype=torch.float32)
+        bad_nan = ref.clone()
+        bad_nan[:5] = float("nan")
+        bad_inf = ref.clone()
+        bad_inf[:5] = float("inf")
+
+        assert all_close_with_slack(ref, ref.clone()) is True
+        assert all_close_with_slack(ref, bad_nan) is False
+        assert all_close_with_slack(ref, bad_inf) is False
+        assert all_close_with_slack(ref.reshape(10, 100), ref[:100]) is False
+
+        mask = torch.tensor([1.0, 2.0, float("-inf"), float("-inf")], dtype=torch.float32)
+        assert all_close_with_slack(mask, mask.clone()) is True
+        assert all_close_with_slack(mask, torch.tensor([1.0, 2.0, float("inf"), float("-inf")])) is False
+
+        assert cosine_similarity(ref, ref.clone()) is True
+        assert cosine_similarity(ref, bad_nan) is False
+        assert cosine_similarity(ref, bad_inf) is False
+        assert cosine_similarity(ref.reshape(10, 100), ref.reshape(100, 10)) is False

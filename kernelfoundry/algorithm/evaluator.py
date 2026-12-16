@@ -114,6 +114,41 @@ class Evaluator:
             # dict.fromkeys dedupes a retried compile's repeats while keeping the order.
             self.log("Compiler resource report:\n" + "\n".join(dict.fromkeys(lines)))
 
+    def log_spirv_audit_report(
+        self,
+        build_result: BuildResult | None,
+        *,
+        verifier_cmd: str | None = None,
+    ) -> list[dict]:
+        """Audit any ``.spv`` build artifacts and log hazard summaries into the evaluation log."""
+        if build_result is None or build_result.artifacts is None:
+            return []
+        from kernelfoundry.testing import audit_spirv_bytes, audit_spirv_file
+
+        reports: list[dict] = []
+        lines: list[str] = []
+        for rel_path in sorted(build_result.artifacts.list_files()):
+            if not rel_path.endswith(".spv"):
+                continue
+            raw = build_result.artifacts.open(rel_path, "rb").read()
+            if not isinstance(raw, (bytes, bytearray)):
+                continue
+            if verifier_cmd:
+                import tempfile
+                from pathlib import Path
+
+                with tempfile.NamedTemporaryFile(suffix=".spv") as tmp:
+                    tmp.write(raw)
+                    tmp.flush()
+                    res = audit_spirv_file(Path(tmp.name), verifier_cmd=verifier_cmd)
+            else:
+                res = audit_spirv_bytes(bytes(raw))
+            reports.append({"path": rel_path, **res.to_dict()})
+            lines.append(res.format_summary(label=rel_path))
+        if lines:
+            self.log("SPIR-V static audit report:\n" + "\n".join(lines))
+        return reports
+
     def log_raw_result(self, result: BuildResult | TestResult | None, prefix: str | None = None) -> None:
         if not self.dump_raw_outputs:
             return
@@ -190,6 +225,12 @@ class Evaluator:
         if task.build_result:
             self.log_raw_result(task.build_result, prefix="build")
             self.log_compiler_resource_report(task.build_result)
+            spirv_reports = self.log_spirv_audit_report(
+                task.build_result,
+                verifier_cmd=self.config.get("spirv_verifier_cmd"),
+            )
+            if spirv_reports:
+                metadata["spirv_audit"] = spirv_reports
             metadata["compile_worker_info"] = task.build_result.worker_info
 
         # restore backup of the reference build result (may be needed for testing custom to compare to reference)
