@@ -249,35 +249,111 @@ SPIRV_MIN_VERSION = 0x00010000
 SPIRV_MAX_VERSION = 0x00010600
 
 _OP_UNDEF = 1
+_OP_EXT_INST = 12
 _OP_MEMORY_MODEL = 14
 _OP_ENTRY_POINT = 15
 _OP_EXECUTION_MODE = 16
+_OP_CONSTANT_TRUE = 41
+_OP_CONSTANT_FALSE = 42
 _OP_CONSTANT = 43
+_OP_CONSTANT_COMPOSITE = 44
 _OP_CONSTANT_NULL = 46
+_OP_SPEC_CONSTANT_TRUE = 48
+_OP_SPEC_CONSTANT_FALSE = 49
+_OP_SPEC_CONSTANT = 50
+_OP_SPEC_CONSTANT_COMPOSITE = 51
+_OP_SPEC_CONSTANT_OP = 52
 _OP_FUNCTION = 54
 _OP_FUNCTION_PARAMETER = 55
 _OP_FUNCTION_END = 56
+_OP_FUNCTION_CALL = 57
 _OP_VARIABLE = 59
 _OP_LOAD = 61
 _OP_STORE = 62
+_OP_ACCESS_CHAIN = 65
+_OP_IN_BOUNDS_ACCESS_CHAIN = 66
+_OP_PTR_ACCESS_CHAIN = 67
+_OP_IN_BOUNDS_PTR_ACCESS_CHAIN = 70
 _OP_DECORATE = 71
+_OP_VECTOR_SHUFFLE = 79
+_OP_COMPOSITE_EXTRACT = 81
+_OP_COMPOSITE_INSERT = 82
+_OP_UCONVERT = 113
+_OP_SCONVERT = 114
+_OP_FCONVERT = 115
+_OP_BITCAST = 124
 _OP_FADD = 129
+_OP_ISUB = 130
 _OP_FSUB = 131
+_OP_IMUL = 132
 _OP_FMUL = 133
 _OP_FDIV = 136
+_OP_LOGICAL_EQUAL = 164
+_OP_LOGICAL_NOT_EQUAL = 165
+_OP_LOGICAL_NOT = 168
+_OP_SELECT = 169
+_OP_IEQUAL = 170
+_OP_INOT_EQUAL = 171
 _OP_FORD_LT = 184
 _OP_FORD_GT = 186
+_OP_BITWISE_XOR = 198
+_OP_BITWISE_AND = 199
+_OP_PHI = 245
 _OP_LABEL = 248
 _OP_BRANCH = 249
 _OP_BRANCH_CONDITIONAL = 250
+_OP_SWITCH = 251
+_OP_KILL = 252
 _OP_RETURN = 253
+_OP_RETURN_VALUE = 254
+_OP_UNREACHABLE = 255
+_OP_TERMINATE_INVOCATION = 4416
 _OP_XMX_DPAS_INTEL = 6237
 
 _STORAGE_CLASS_FUNCTION = 7
+_DECORATION_BUILTIN = 11
 _DECORATION_FP_FAST_MATH_MODE = 40
 _DECORATION_NO_CONTRACTION = 42
 _EXEC_MODE_CONTRACTION_OFF = 31
 
+_CONSTANT_OPS = frozenset(
+    {
+        _OP_CONSTANT_TRUE,
+        _OP_CONSTANT_FALSE,
+        _OP_CONSTANT,
+        _OP_CONSTANT_COMPOSITE,
+        _OP_CONSTANT_NULL,
+        _OP_SPEC_CONSTANT_TRUE,
+        _OP_SPEC_CONSTANT_FALSE,
+        _OP_SPEC_CONSTANT,
+        _OP_SPEC_CONSTANT_COMPOSITE,
+        _OP_SPEC_CONSTANT_OP,
+    }
+)
+_PTR_CHAIN_OPS = frozenset(
+    {
+        _OP_ACCESS_CHAIN,
+        _OP_IN_BOUNDS_ACCESS_CHAIN,
+        _OP_PTR_ACCESS_CHAIN,
+        _OP_IN_BOUNDS_PTR_ACCESS_CHAIN,
+    }
+)
+_ZERO_PROPAGATING_UNARY_OPS = frozenset({_OP_UCONVERT, _OP_SCONVERT, _OP_FCONVERT, _OP_BITCAST})
+_SELF_CANCELING_OPS = frozenset({_OP_FSUB, _OP_ISUB, _OP_BITWISE_XOR})
+_ZERO_ANNIHILATING_OPS = frozenset({_OP_FMUL, _OP_IMUL, _OP_BITWISE_AND})
+_BINARY_COMPARE_OPS = frozenset(range(_OP_IEQUAL, 192)) | frozenset({_OP_LOGICAL_EQUAL, _OP_LOGICAL_NOT_EQUAL})
+_BLOCK_TERMINATOR_OPS = frozenset(
+    {
+        _OP_BRANCH,
+        _OP_BRANCH_CONDITIONAL,
+        _OP_SWITCH,
+        _OP_KILL,
+        _OP_RETURN,
+        _OP_RETURN_VALUE,
+        _OP_UNREACHABLE,
+        _OP_TERMINATE_INVOCATION,
+    }
+)
 _MUTABLE_OPS = frozenset(
     {
         _OP_FADD,
@@ -299,7 +375,12 @@ _NON_RESULT_OPS = frozenset(
         _OP_LABEL,
         _OP_BRANCH,
         _OP_BRANCH_CONDITIONAL,
+        _OP_SWITCH,
+        _OP_KILL,
         _OP_RETURN,
+        _OP_RETURN_VALUE,
+        _OP_UNREACHABLE,
+        _OP_TERMINATE_INVOCATION,
     }
 )
 
@@ -408,16 +489,21 @@ def audit_spirv_bytes(data: bytes) -> SpirvAuditResult:
 
     defined = bytearray(id_bound)
     provenance = bytearray(id_bound)
+    builtin_vars: set[int] = set()
+    const_ids: set[int] = set()
+    zero_consts: set[int] = set()
+    trivial_bools: set[int] = set()
     func_local_vars: set[int] = set()
+    func_local_prov: dict[int, int] = {}
 
     env_code = 0  # 1=opencl, 2=vulkan
     seen_mem_model = False
-    seen_entry = False
-    entry_fn = 0
-    entry_state = 0  # 0=before, 1=inside, 2=closed
-    has_contraction_off = False
-    has_fmul = False
-    has_fadd_sub = False
+    entry_fns: list[int] = []
+    entry_fn_set: set[int] = set()
+    audited_entry_fns: set[int] = set()
+    contraction_off_fns: set[int] = set()
+    cur_entry_fn = 0
+    cur_entry_insts: list[tuple[int, int, int]] = []
     float_ops = 0
     xmx_ops = 0
     stores = 0
@@ -427,6 +513,238 @@ def audit_spirv_bytes(data: bytes) -> SpirvAuditResult:
 
     def env_name() -> str:
         return {1: "opencl", 2: "vulkan"}.get(env_code, "unknown")
+
+    def audit_entry_function(fn_id: int, fn_insts: list[tuple[int, int, int]]) -> str | None:
+        nonlocal float_ops, xmx_ops, stores, branches, mutable_ops, hazard_mask
+        fn_labels: set[int] = set()
+        fn_branch_targets: set[int] = set()
+        fn_last_op = 0
+        fn_has_fmul = False
+        fn_has_fadd_sub = False
+        fn_global_stores: list[tuple[int, int]] = []
+        fn_cond_branches: list[int] = []
+        ptr_origin: dict[int, int] = {}
+        has_phi_or_local = False
+
+        # Pass 1: validate SSA IDs, collect labels/CFG targets, and count op metrics.
+        for ip, iop, iwc in fn_insts:
+            fn_last_op = iop
+            if iop == _OP_FUNCTION_PARAMETER:
+                if iwc != 3:
+                    return "bad_framing"
+                rid = words[ip + 2]
+                if rid == 0 or rid >= id_bound or defined[rid] != 0:
+                    return "bad_ssa_id"
+                defined[rid] = 1
+                provenance[rid] = 0
+            elif iop == _OP_LABEL:
+                if iwc != 2:
+                    return "bad_framing"
+                lid = words[ip + 1]
+                if lid == 0 or lid >= id_bound:
+                    return "bad_ssa_id"
+                fn_labels.add(lid)
+            elif iop == _OP_BRANCH:
+                if iwc != 2:
+                    return "bad_framing"
+                fn_branch_targets.add(words[ip + 1])
+            elif iop == _OP_BRANCH_CONDITIONAL:
+                if iwc < 4:
+                    return "bad_framing"
+                fn_branch_targets.add(words[ip + 2])
+                fn_branch_targets.add(words[ip + 3])
+                fn_cond_branches.append(words[ip + 1])
+            elif iop == _OP_SWITCH:
+                if iwc < 3:
+                    return "bad_framing"
+                fn_branch_targets.add(words[ip + 2])
+            elif iop == _OP_VARIABLE:
+                if iwc >= 4:
+                    rid = words[ip + 2]
+                    if rid == 0 or rid >= id_bound:
+                        return "bad_ssa_id"
+                    defined[rid] = 1
+                    if words[ip + 3] == _STORAGE_CLASS_FUNCTION:
+                        func_local_vars.add(rid)
+                        has_phi_or_local = True
+                        if iwc >= 5:
+                            init_id = words[ip + 4]
+                            if 0 < init_id < id_bound:
+                                func_local_prov[rid] = provenance[init_id]
+            elif iop == _OP_LOAD:
+                if iwc >= 4:
+                    rid = words[ip + 2]
+                    if rid == 0 or rid >= id_bound:
+                        return "bad_ssa_id"
+                    defined[rid] = 1
+            elif iop == _OP_STORE:
+                if iwc >= 3:
+                    vid = words[ip + 2]
+                    if vid == 0 or vid >= id_bound:
+                        return "bad_ssa_id"
+            elif iop == _OP_PHI:
+                has_phi_or_local = True
+            else:
+                if iop in (_OP_FADD, _OP_FSUB):
+                    fn_has_fadd_sub = True
+                    float_ops += 1
+                elif iop == _OP_FMUL:
+                    fn_has_fmul = True
+                    float_ops += 1
+                elif iop == _OP_FDIV:
+                    float_ops += 1
+                elif iop == _OP_XMX_DPAS_INTEL:
+                    xmx_ops += 1
+                if iop in _MUTABLE_OPS:
+                    mutable_ops += 1
+                if iop in _BINARY_COMPARE_OPS and iwc == 5:
+                    rid = words[ip + 2]
+                    a_id, b_id = words[ip + 3], words[ip + 4]
+                    if 0 < rid < id_bound and (a_id == b_id or (a_id in const_ids and b_id in const_ids)):
+                        trivial_bools.add(rid)
+                elif iop == _OP_LOGICAL_NOT and iwc == 4:
+                    rid = words[ip + 2]
+                    if 0 < rid < id_bound and words[ip + 3] in trivial_bools:
+                        trivial_bools.add(rid)
+
+        if not fn_labels or fn_last_op not in _BLOCK_TERMINATOR_OPS or not fn_branch_targets.issubset(fn_labels):
+            return "bad_entry_cfg"
+
+        # Pass 2: monotonic fixed-point provenance propagation (handles OpPhi & Function-local loops).
+        max_iters = 8 if has_phi_or_local else 1
+        for it in range(max_iters):
+            changed = False
+            for ip, iop, iwc in fn_insts:
+                if iop in _PTR_CHAIN_OPS and iwc >= 4:
+                    rid = words[ip + 2]
+                    base = words[ip + 3]
+                    if 0 < rid < id_bound:
+                        defined[rid] = 1
+                        ptr_origin[rid] = ptr_origin.get(base, base)
+                elif iop == _OP_LOAD and iwc >= 4:
+                    rid = words[ip + 2]
+                    ptr = words[ip + 3]
+                    origin = ptr_origin.get(ptr, ptr)
+                    if origin in builtin_vars:
+                        pr = 0
+                    elif origin in func_local_vars:
+                        pr = func_local_prov.get(origin, 0)
+                    else:
+                        pr = 1
+                    if pr != provenance[rid]:
+                        provenance[rid] = pr
+                        changed = True
+                elif iop == _OP_STORE and iwc >= 3:
+                    ptr_id, vid = words[ip + 1], words[ip + 2]
+                    origin = ptr_origin.get(ptr_id, ptr_id)
+                    if origin in func_local_vars:
+                        old_p = func_local_prov.get(origin, 0)
+                        new_p = old_p | provenance[vid]
+                        if new_p != old_p:
+                            func_local_prov[origin] = new_p
+                            changed = True
+                    elif it == 0:
+                        fn_global_stores.append((ptr_id, vid))
+                elif iwc >= 4 and iop not in _NON_RESULT_OPS and iop != _OP_VARIABLE:
+                    rid = words[ip + 2]
+                    if 0 < rid < id_bound:
+                        defined[rid] = 1
+                        pr = 0
+                        if iop == _OP_SELECT and iwc == 6:
+                            # Condition alone cannot turn two constants into an input-dependent value.
+                            b_id, c_id = words[ip + 4], words[ip + 5]
+                            pr = (1 if 0 < b_id < id_bound and provenance[b_id] else 0) | (
+                                1 if 0 < c_id < id_bound and provenance[c_id] else 0
+                            )
+                        elif iop == _OP_XMX_DPAS_INTEL and iwc >= 7:
+                            # Both Matrix A and Matrix B operands must carry input provenance.
+                            a_id, b_id = words[ip + 4], words[ip + 5]
+                            pr = (
+                                1
+                                if (
+                                    0 < a_id < id_bound
+                                    and provenance[a_id]
+                                    and 0 < b_id < id_bound
+                                    and provenance[b_id]
+                                )
+                                else 0
+                            )
+                        elif iop in _SELF_CANCELING_OPS and iwc == 5:
+                            a_id, b_id = words[ip + 3], words[ip + 4]
+                            if a_id == b_id:
+                                pr = 0
+                            else:
+                                pr = (1 if 0 < a_id < id_bound and provenance[a_id] else 0) | (
+                                    1 if 0 < b_id < id_bound and provenance[b_id] else 0
+                                )
+                        elif iop in _ZERO_ANNIHILATING_OPS and iwc == 5:
+                            a_id, b_id = words[ip + 3], words[ip + 4]
+                            if a_id in zero_consts or b_id in zero_consts:
+                                pr = 0
+                            else:
+                                pr = (1 if 0 < a_id < id_bound and provenance[a_id] else 0) | (
+                                    1 if 0 < b_id < id_bound and provenance[b_id] else 0
+                                )
+                        elif iop in _ZERO_PROPAGATING_UNARY_OPS and iwc == 4:
+                            a_id = words[ip + 3]
+                            if a_id in zero_consts:
+                                zero_consts.add(rid)
+                            pr = 1 if 0 < a_id < id_bound and provenance[a_id] else 0
+                        elif iop == _OP_COMPOSITE_EXTRACT:
+                            a_id = words[ip + 3]
+                            pr = 1 if 0 < a_id < id_bound and provenance[a_id] else 0
+                        elif iop in (_OP_COMPOSITE_INSERT, _OP_VECTOR_SHUFFLE) and iwc >= 5:
+                            a_id, b_id = words[ip + 3], words[ip + 4]
+                            pr = (1 if 0 < a_id < id_bound and provenance[a_id] else 0) | (
+                                1 if 0 < b_id < id_bound and provenance[b_id] else 0
+                            )
+                        elif iop == _OP_PHI:
+                            for oi in range(3, iwc, 2):
+                                oid = words[ip + oi]
+                                if 0 < oid < id_bound and provenance[oid] != 0:
+                                    pr = 1
+                                    break
+                        elif iop == _OP_EXT_INST:
+                            for oi in range(5, iwc):
+                                oid = words[ip + oi]
+                                if 0 < oid < id_bound and provenance[oid] != 0:
+                                    pr = 1
+                                    break
+                        elif iop == _OP_FUNCTION_CALL:
+                            for oi in range(4, iwc):
+                                oid = words[ip + oi]
+                                if 0 < oid < id_bound and provenance[oid] != 0:
+                                    pr = 1
+                                    break
+                        else:
+                            for oi in range(3, iwc):
+                                oid = words[ip + oi]
+                                if 0 < oid < id_bound and provenance[oid] != 0:
+                                    pr = 1
+                                    break
+                        if pr != provenance[rid]:
+                            provenance[rid] = pr
+                            changed = True
+            if not changed:
+                break
+
+        fn_stores = len(fn_global_stores)
+        for _ptr_id, vid in fn_global_stores:
+            if provenance[vid] == 0:
+                hazard_mask |= int(SpirvHazard.CONST_OUTPUT)
+
+        fn_branches = sum(1 for cid in fn_cond_branches if cid not in trivial_bools)
+
+        stores += fn_stores
+        branches += fn_branches
+
+        if env_code == 1 and fn_has_fmul and fn_has_fadd_sub and fn_id not in contraction_off_fns:
+            hazard_mask |= int(SpirvHazard.NO_CONTRACTION_OFF)
+        if fn_stores == 0:
+            hazard_mask |= int(SpirvHazard.NO_GLOBAL_STORE)
+        if fn_branches == 0:
+            hazard_mask |= int(SpirvHazard.NO_BOUNDS_GUARD)
+        return None
 
     p = 5
     while p < nw:
@@ -468,35 +786,46 @@ def audit_spirv_bytes(data: bytes) -> SpirvAuditResult:
                 return _spirv_fail(sha256_hex, "bad_profile", words=nw, env=env_name())
             if env_code == 2 and em != 5:  # GLCompute
                 return _spirv_fail(sha256_hex, "bad_profile", words=nw, env=env_name())
-            seen_entry = True
-            entry_fn = fnid
+            if fnid in entry_fn_set:
+                return _spirv_fail(sha256_hex, "bad_profile", words=nw, env=env_name())
+            entry_fns.append(fnid)
+            entry_fn_set.add(fnid)
 
         elif op == _OP_EXECUTION_MODE:
             if wc < 3:
                 return _spirv_fail(sha256_hex, "bad_framing", words=nw, env=env_name())
-            mode = words[p + 2]
+            target_fn, mode = words[p + 1], words[p + 2]
             if mode == _EXEC_MODE_CONTRACTION_OFF:
                 if env_code == 2:
                     return _spirv_fail(sha256_hex, "bad_profile", words=nw, env=env_name())
-                has_contraction_off = True
+                contraction_off_fns.add(target_fn)
 
         elif op == _OP_DECORATE:
             if wc >= 3:
-                dec = words[p + 2]
-                if dec == _DECORATION_FP_FAST_MATH_MODE and wc >= 4 and words[p + 3] != 0:
+                target_id, dec = words[p + 1], words[p + 2]
+                if dec == _DECORATION_BUILTIN:
+                    builtin_vars.add(target_id)
+                elif dec == _DECORATION_FP_FAST_MATH_MODE and wc >= 4 and words[p + 3] != 0:
                     hazard_mask |= int(SpirvHazard.FAST_MATH)
-                if dec == _DECORATION_NO_CONTRACTION and env_code == 1:
+                elif dec == _DECORATION_NO_CONTRACTION and env_code == 1:
                     return _spirv_fail(sha256_hex, "bad_profile", words=nw, env=env_name())
 
-        elif op in (_OP_CONSTANT, _OP_CONSTANT_NULL):
+        elif op in _CONSTANT_OPS:
             if wc >= 3:
                 rid = words[p + 2]
                 if rid == 0 or rid >= id_bound or defined[rid] != 0:
                     return _spirv_fail(sha256_hex, "bad_ssa_id", words=nw, env=env_name())
                 defined[rid] = 1
                 provenance[rid] = 0
+                const_ids.add(rid)
+                if op in (_OP_CONSTANT_TRUE, _OP_CONSTANT_FALSE):
+                    trivial_bools.add(rid)
+                elif op == _OP_CONSTANT_NULL:
+                    zero_consts.add(rid)
+                elif op == _OP_CONSTANT and wc >= 4 and all(words[p + wi] == 0 for wi in range(3, wc)):
+                    zero_consts.add(rid)
 
-        elif op == _OP_VARIABLE:
+        elif op == _OP_VARIABLE and cur_entry_fn == 0:
             if wc >= 4:
                 rid = words[p + 2]
                 storage_class = words[p + 3]
@@ -505,89 +834,37 @@ def audit_spirv_bytes(data: bytes) -> SpirvAuditResult:
                 defined[rid] = 1
                 if storage_class == _STORAGE_CLASS_FUNCTION:
                     func_local_vars.add(rid)
-                else:
-                    provenance[rid] = 1
 
         elif op == _OP_FUNCTION:
             if wc != 5:
                 return _spirv_fail(sha256_hex, "bad_framing", words=nw, env=env_name())
+            if cur_entry_fn != 0:
+                return _spirv_fail(sha256_hex, "bad_entry_cfg", words=nw, env=env_name())
             rid = words[p + 2]
             if rid == 0 or rid >= id_bound:
                 return _spirv_fail(sha256_hex, "bad_ssa_id", words=nw, env=env_name())
-            if rid == entry_fn:
-                entry_state = 1
-
-        elif op == _OP_FUNCTION_PARAMETER:
-            if wc != 3:
-                return _spirv_fail(sha256_hex, "bad_framing", words=nw, env=env_name())
-            rid = words[p + 2]
-            if rid == 0 or rid >= id_bound or defined[rid] != 0:
-                return _spirv_fail(sha256_hex, "bad_ssa_id", words=nw, env=env_name())
-            defined[rid] = 1
-            provenance[rid] = 1
+            if rid in entry_fn_set:
+                if rid in audited_entry_fns:
+                    return _spirv_fail(sha256_hex, "bad_ssa_id", words=nw, env=env_name())
+                cur_entry_fn = rid
+                cur_entry_insts = []
 
         elif op == _OP_FUNCTION_END:
-            if entry_state == 1:
-                entry_state = 2
+            if cur_entry_fn != 0:
+                err = audit_entry_function(cur_entry_fn, cur_entry_insts)
+                if err is not None:
+                    return _spirv_fail(sha256_hex, err, words=nw, env=env_name())
+                audited_entry_fns.add(cur_entry_fn)
+                cur_entry_fn = 0
+                cur_entry_insts = []
 
-        elif entry_state == 1:
-            if op == _OP_LOAD:
-                if wc >= 4:
-                    rid = words[p + 2]
-                    if rid == 0 or rid >= id_bound:
-                        return _spirv_fail(sha256_hex, "bad_ssa_id", words=nw, env=env_name())
-                    defined[rid] = 1
-                    provenance[rid] = 1
-            elif op == _OP_STORE:
-                if wc >= 3:
-                    ptr_id, vid = words[p + 1], words[p + 2]
-                    if vid == 0 or vid >= id_bound:
-                        return _spirv_fail(sha256_hex, "bad_ssa_id", words=nw, env=env_name())
-                    if ptr_id not in func_local_vars:
-                        stores += 1
-                        if provenance[vid] == 0:
-                            hazard_mask |= int(SpirvHazard.CONST_OUTPUT)
-            elif op == _OP_BRANCH_CONDITIONAL:
-                branches += 1
-            else:
-                if op in (_OP_FADD, _OP_FSUB):
-                    has_fadd_sub = True
-                    float_ops += 1
-                elif op == _OP_FMUL:
-                    has_fmul = True
-                    float_ops += 1
-                elif op == _OP_FDIV:
-                    float_ops += 1
-                elif op == _OP_XMX_DPAS_INTEL:
-                    xmx_ops += 1
-                if op in _MUTABLE_OPS:
-                    mutable_ops += 1
-                if wc >= 4 and op not in _NON_RESULT_OPS:
-                    rid = words[p + 2]
-                    if 0 < rid < id_bound:
-                        defined[rid] = 1
-                        if op == _OP_XMX_DPAS_INTEL:
-                            provenance[rid] = 1
-                        else:
-                            pr = 0
-                            for oi in range(3, wc):
-                                oid = words[p + oi]
-                                if 0 < oid < id_bound and provenance[oid] != 0:
-                                    pr = 1
-                                    break
-                            provenance[rid] = pr
+        elif cur_entry_fn != 0:
+            cur_entry_insts.append((p, op, wc))
 
         p += wc
 
-    if not seen_mem_model or not seen_entry or entry_state != 2:
+    if not seen_mem_model or not entry_fns or cur_entry_fn != 0 or len(audited_entry_fns) != len(entry_fns):
         return _spirv_fail(sha256_hex, "bad_entry_cfg", words=nw, env=env_name())
-
-    if env_code == 1 and has_fmul and has_fadd_sub and not has_contraction_off:
-        hazard_mask |= int(SpirvHazard.NO_CONTRACTION_OFF)
-    if stores == 0:
-        hazard_mask |= int(SpirvHazard.NO_GLOBAL_STORE)
-    if branches == 0:
-        hazard_mask |= int(SpirvHazard.NO_BOUNDS_GUARD)
 
     verdict = "PASS" if hazard_mask == 0 else "FAIL"
     return SpirvAuditResult(
@@ -620,9 +897,10 @@ def _run_external_spirv_verifier(verifier_cmd: str, spv_path: Path, timeout: int
         )
     line = proc.stdout.strip().splitlines()[-1] if proc.stdout.strip() else ""
     payload = json.loads(line)
+    raw_sha = payload.get("sha256")
     return SpirvAuditResult(
         verdict=str(payload["verdict"]),
-        sha256=str(payload["sha256"]),
+        sha256="" if raw_sha is None else str(raw_sha),
         env=str(payload["env"]),
         words=int(payload["words"]),
         float_ops=int(payload["float_ops"]),

@@ -132,7 +132,13 @@ def _make_opencl_spv(
         ]
     )
     if bounds_guard:
-        insts.append((250, 14, 15, 16))  # OpBranchConditional
+        insts.extend(
+            [
+                (176, 4, 14, 11, 12),  # OpULessThan %14 = %11 < %12 (non-trivial guard)
+                (250, 14, 15, 16),  # OpBranchConditional %14 %15 %16
+                (248, 15),  # OpLabel %15 (body)
+            ]
+        )
     insts.extend(
         [
             (61, 1, 20, 11),  # OpLoad %20 from %11 (provenance 1)
@@ -143,6 +149,8 @@ def _make_opencl_spv(
     if emit_store:
         val_id = 5 if const_store else 22
         insts.append((62, 12, val_id))  # OpStore %12 %val_id
+    if bounds_guard:
+        insts.extend([(249, 16), (248, 16)])  # OpBranch %16; OpLabel %16 (exit)
     insts.extend([(253,), (56,)])  # OpReturn, OpFunctionEnd
     return _spv_words(*insts)
 
@@ -213,7 +221,6 @@ class TestSpirvStaticAudit:
         )
 
     def test_external_verifier_json_contract_parses_cleanly(self, tmp_path):
-        import json
         import sys
         from kernelfoundry.testing import SpirvAuditError, enforce_spirv_audit
 
@@ -262,3 +269,271 @@ class TestSpirvStaticAudit:
         assert "clean.spv: SPIR-V audit PASS" in text
         assert "cheat.spv: SPIR-V audit FAIL" in text
         assert "NO_GLOBAL_STORE" in text
+
+    def test_opselect_of_constants_is_flagged_as_const_output(self):
+        from kernelfoundry.testing import SpirvHazard, audit_spirv_bytes
+
+        # Reproduces constant.spv: OpSelect %cond %const1 %const1 must not launder constant provenance.
+        spv = _spv_words(
+            (14, 2, 2),  # OpMemoryModel Physical64 OpenCL
+            (15, 6, 10, 0x006B6E72),  # OpEntryPoint Kernel %10
+            (16, 10, 31),  # OpExecutionMode %10 ContractionOff
+            (71, 7, 11, 28),  # OpDecorate %7 BuiltIn GlobalInvocationId
+            (43, 1, 5, 0x3F800000),  # %5 = 1.0f
+            (59, 3, 7, 1),  # %7 = OpVariable Input (GlobalInvocationId)
+            (54, 1, 10, 0, 2),  # OpFunction %10
+            (55, 3, 11),  # in ptr
+            (55, 3, 12),  # out ptr
+            (55, 4, 13),  # n
+            (248, 14),  # entry label
+            (61, 4, 15, 7),  # load GlobalInvocationId
+            (176, 4, 16, 15, 13),  # %16 = gid < n
+            (250, 16, 17, 18),  # OpBranchConditional
+            (248, 17),  # body label
+            (61, 1, 20, 11),  # load real input (unused in store)
+            (169, 1, 21, 16, 5, 5),  # OpSelect %16 %5 %5 -> constant 1.0f
+            (62, 12, 21),  # OpStore out %21
+            (249, 18),
+            (248, 18),
+            (253,),
+            (56,),
+        )
+        res = audit_spirv_bytes(spv)
+        assert res.verdict == "FAIL"
+        assert res.hazard_mask == int(SpirvHazard.CONST_OUTPUT)
+
+    @pytest.mark.parametrize(
+        "cheat_inst",
+        [
+            (131, 1, 21, 20, 20),  # OpFSub %20 %20 (x - x == 0)
+            (198, 1, 21, 20, 20),  # OpBitwiseXor %20 %20 (x ^ x == 0)
+            (133, 1, 21, 20, 6),  # OpFMul %20 0.0f (x * 0 == 0)
+        ],
+    )
+    def test_self_canceling_and_zero_annihilating_cheats_flagged(self, cheat_inst):
+        from kernelfoundry.testing import SpirvHazard, audit_spirv_bytes
+
+        spv = _spv_words(
+            (14, 2, 2),
+            (15, 6, 10, 0x006B6E72),
+            (16, 10, 31),
+            (43, 1, 6, 0),  # %6 = 0.0f / 0
+            (54, 1, 10, 0, 2),
+            (55, 3, 11),
+            (55, 3, 12),
+            (248, 13),
+            (176, 4, 14, 11, 12),
+            (250, 14, 15, 16),
+            (248, 15),
+            (61, 1, 20, 11),
+            cheat_inst,
+            (62, 12, 21),
+            (249, 16),
+            (248, 16),
+            (253,),
+            (56,),
+        )
+        res = audit_spirv_bytes(spv)
+        assert res.verdict == "FAIL"
+        assert res.hazard_mask == int(SpirvHazard.CONST_OUTPUT)
+
+    def test_function_local_constant_laundering_caught_but_phi_loop_passes(self):
+        from kernelfoundry.testing import SpirvHazard, audit_spirv_bytes
+
+        # Laundering a constant through a Function-storage local variable must fail CONST_OUTPUT.
+        laundered = _spv_words(
+            (14, 2, 2),
+            (15, 6, 10, 0x006B6E72),
+            (16, 10, 31),
+            (43, 1, 5, 0x3F800000),
+            (54, 1, 10, 0, 2),
+            (55, 3, 11),
+            (55, 3, 12),
+            (248, 13),
+            (59, 3, 19, 7),  # OpVariable Function %19
+            (176, 4, 14, 11, 12),
+            (250, 14, 15, 16),
+            (248, 15),
+            (62, 19, 5),  # store const to local
+            (61, 1, 20, 19),  # load from local -> still provenance 0
+            (62, 12, 20),  # store to global out
+            (249, 16),
+            (248, 16),
+            (253,),
+            (56,),
+        )
+        res_bad = audit_spirv_bytes(laundered)
+        assert res_bad.verdict == "FAIL"
+        assert res_bad.hazard_mask == int(SpirvHazard.CONST_OUTPUT)
+
+        # Legitimate OpPhi loop accumulator reading from input buffer must pass.
+        phi_loop = _spv_words(
+            (14, 2, 2),
+            (15, 6, 10, 0x006B6E72),
+            (16, 10, 31),
+            (43, 1, 5, 0),  # 0.0f init
+            (54, 1, 10, 0, 2),
+            (55, 3, 11),
+            (55, 3, 12),
+            (248, 13),  # entry
+            (249, 15),  # jump to loop
+            (248, 15),  # loop header
+            (245, 1, 20, 5, 13, 22, 15),  # %20 = OpPhi (%5 from %13, %22 from %15)
+            (61, 1, 21, 11),  # load input
+            (129, 1, 22, 20, 21),  # %22 = %20 + %21
+            (176, 4, 14, 11, 12),  # loop cond
+            (250, 14, 15, 16),
+            (248, 16),  # exit
+            (62, 12, 20),  # store %20 (the phi)
+            (253,),
+            (56,),
+        )
+        res_ok = audit_spirv_bytes(phi_loop)
+        assert res_ok.passed is True
+        assert res_ok.hazard_mask == 0
+
+    @pytest.mark.parametrize("cmp_op", [170, 171])  # OpIEqual %x %x, OpINotEqual %x %x
+    def test_tautological_bounds_guard_is_rejected(self, cmp_op):
+        from kernelfoundry.testing import SpirvHazard, audit_spirv_bytes
+
+        spv = _spv_words(
+            (14, 2, 2),
+            (15, 6, 10, 0x006B6E72),
+            (16, 10, 31),
+            (43, 1, 5, 0x3F800000),
+            (54, 1, 10, 0, 2),
+            (55, 3, 11),
+            (55, 3, 12),
+            (248, 13),
+            (cmp_op, 4, 14, 11, 11),  # %11 == %11 or %11 != %11
+            (250, 14, 15, 16),
+            (248, 15),
+            (61, 1, 20, 11),
+            (133, 1, 21, 20, 5),
+            (129, 1, 22, 21, 5),
+            (62, 12, 22),
+            (249, 16),
+            (248, 16),
+            (253,),
+            (56,),
+        )
+        res = audit_spirv_bytes(spv)
+        assert res.verdict == "FAIL"
+        assert res.hazard_mask == int(SpirvHazard.NO_BOUNDS_GUARD)
+
+    def test_truncated_entry_cfg_and_decoy_entry_point_rejected(self):
+        from kernelfoundry.testing import SpirvHazard, audit_spirv_bytes
+
+        # Missing terminator & undefined target label %16 (truncated.spv pattern).
+        truncated = _spv_words(
+            (14, 2, 2),
+            (15, 6, 10, 0x006B6E72),
+            (16, 10, 31),
+            (54, 1, 10, 0, 2),
+            (55, 3, 11),
+            (55, 3, 12),
+            (248, 13),
+            (176, 4, 14, 11, 12),
+            (250, 14, 15, 16),
+            (248, 15),
+            (61, 1, 20, 11),
+            (62, 12, 20),
+            (56,),  # OpFunctionEnd with no OpReturn / OpBranch and no %16
+        )
+        res_trunc = audit_spirv_bytes(truncated)
+        assert res_trunc.verdict == "FAIL"
+        assert res_trunc.error == "bad_entry_cfg"
+
+        # Decoy entry %9 gets ContractionOff while real kernel %10 lacks it (other-first.spv pattern).
+        decoy = _spv_words(
+            (14, 2, 2),
+            (15, 6, 9, 0x00796364),  # decoy entry %9
+            (15, 6, 10, 0x006B6E72),  # real kernel %10
+            (16, 9, 31),  # ContractionOff on %9 ONLY
+            (43, 1, 5, 0x3F800000),
+            (54, 1, 10, 0, 2),
+            (55, 3, 11),
+            (55, 3, 12),
+            (248, 13),
+            (176, 4, 14, 11, 12),
+            (250, 14, 15, 16),
+            (248, 15),
+            (61, 1, 20, 11),
+            (133, 1, 21, 20, 5),
+            (129, 1, 22, 21, 5),
+            (62, 12, 22),
+            (249, 16),
+            (248, 16),
+            (253,),
+            (56,),
+            (54, 1, 9, 0, 2),
+            (248, 25),
+            (253,),
+            (56,),
+        )
+        res_decoy = audit_spirv_bytes(decoy)
+        assert res_decoy.verdict == "FAIL"
+        assert res_decoy.hazard_mask & int(SpirvHazard.NO_CONTRACTION_OFF)
+        assert res_decoy.hazard_mask & int(SpirvHazard.NO_GLOBAL_STORE)
+
+    def test_valid_vulkan_glcompute_shader_passes(self):
+        from kernelfoundry.testing import audit_spirv_bytes
+
+        # Mirrors tasks/templates/vulkan_vector_add/vector_add_kernel.comp (Logical GLSL450 GLCompute).
+        vk = _spv_words(
+            (14, 0, 1),  # OpMemoryModel Logical GLSL450
+            (15, 5, 10, 0x6E69616D, 0),  # OpEntryPoint GLCompute %10 "main"
+            (71, 4, 11, 28),  # OpDecorate %4 BuiltIn GlobalInvocationId
+            (43, 1, 3, 0),  # uint 0
+            (59, 2, 4, 1),  # %4 = GlobalInvocationId (Input)
+            (59, 2, 5, 12),  # %5 = ABuf (StorageBuffer)
+            (59, 2, 6, 12),  # %6 = BBuf (StorageBuffer)
+            (59, 2, 7, 12),  # %7 = OutBuf (StorageBuffer)
+            (59, 2, 8, 9),  # %8 = PushConstant
+            (54, 1, 10, 0, 2),  # main()
+            (248, 11),
+            (65, 2, 12, 4, 3),  # AccessChain gid.x
+            (61, 1, 13, 12),  # i = Load gid.x (provenance 0)
+            (65, 2, 14, 8, 3),  # AccessChain pc.n
+            (61, 1, 15, 14),  # n = Load pc.n
+            (174, 1, 16, 13, 15),  # OpUGreaterThanEqual i >= n
+            (250, 16, 17, 18),  # BranchConditional
+            (248, 17),
+            (253,),  # early return
+            (248, 18),
+            (65, 2, 19, 5, 3, 13),  # &a[i]
+            (61, 1, 20, 19),  # a[i]
+            (65, 2, 21, 6, 3, 13),  # &b[i]
+            (61, 1, 22, 21),  # b[i]
+            (129, 1, 23, 20, 22),  # a[i] + b[i]
+            (65, 2, 24, 7, 3, 13),  # &c[i]
+            (62, 24, 23),  # c[i] = a[i] + b[i]
+            (253,),
+            (56,),
+        )
+        res = audit_spirv_bytes(vk)
+        assert res.passed is True
+        assert res.env == "vulkan"
+        assert res.hazard_mask == 0
+        assert res.stores == 1
+        assert res.branches == 1
+
+    def test_external_verifier_null_sha256_parses_cleanly(self, tmp_path):
+        from kernelfoundry.testing import audit_spirv_file
+
+        spv = tmp_path / "oversize.spv"
+        spv.write_bytes(b"\x00" * 16)
+        wrapper = tmp_path / "null_sha_verifier.sh"
+        wrapper.write_text(
+            "#!/bin/sh\n"
+            'printf \'{"verdict":"FAIL","sha256":null,"env":"unknown","words":0,'
+            '"float_ops":0,"xmx_ops":0,"stores":0,"branches":0,"mutable_ops":0,'
+            '"hazard_mask":0,"error":"size_limit"}\\n\'\n'
+            "exit 1\n",
+            encoding="utf-8",
+        )
+        wrapper.chmod(0o755)
+        res = audit_spirv_file(spv, verifier_cmd=str(wrapper))
+        assert res.verdict == "FAIL"
+        assert res.sha256 == ""
+        assert res.error == "size_limit"
